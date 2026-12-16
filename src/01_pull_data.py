@@ -3,15 +3,20 @@
 Run from the repository root.
 
   1) Count first (no download):
-       python src/01_pull_data.py --count-only --start-year 2010 --end-year 2026
+       python src/01_pull_data.py --count-only --start-year 2024 --end-year 2026
 
-  2) Then fetch, once the count looks right (roughly 2,000 to 10,000):
-       python src/01_pull_data.py --start-year 2015 --end-year 2026 --max-records 10000
+  2) Then fetch:
+       python src/01_pull_data.py --start-year 2024 --end-year 2026
 
-Needs NCBI_EMAIL in the environment or in .env. NCBI_API_KEY is optional
-and raises the rate limit from 3 to 10 requests per second.
+The pull is done one year at a time, because PubMed will not return more than
+~10,000 records from a single search. A year with more than that is split by
+month automatically.
+
+Needs NCBI_EMAIL (your real address) in the environment or in .env.
+NCBI_API_KEY is optional and raises the rate limit from 3 to 10 requests/second.
 """
 import argparse
+import calendar
 import json
 import os
 import time
@@ -33,14 +38,16 @@ TOPIC = (
 )
 FILTERS = "hasabstract AND english[lang]"
 BATCH = 200
+PUBMED_CAP = 9999  # max records retrievable from one search
 
 EMAIL = os.environ.get("NCBI_EMAIL")
 API_KEY = os.environ.get("NCBI_API_KEY")
 DELAY = 0.11 if API_KEY else 0.34
 
 
-def build_query(start_year: int, end_year: int) -> str:
-    return f"({TOPIC}) AND {FILTERS} AND {start_year}:{end_year}[dp]"
+def build_query(date_range: str) -> str:
+    """date_range like '2024' or '2024/03/01:2024/03/31'."""
+    return f"({TOPIC}) AND {FILTERS} AND {date_range}[dp]"
 
 
 def get(endpoint: str, **params) -> requests.Response:
@@ -66,41 +73,43 @@ def count(term: str) -> int:
     return int(r.json()["esearchresult"]["count"])
 
 
+def windows_for_year(year: int):
+    """Yield (label, date_range, count) windows that each fit under the cap."""
+    n = count(build_query(str(year)))
+    if n <= PUBMED_CAP:
+        yield str(year), str(year), n
+        return
+    for m in range(1, 13):
+        last = calendar.monthrange(year, m)[1]
+        rng = f"{year}/{m:02d}/01:{year}/{m:02d}/{last}"
+        yield f"{year}-{m:02d}", rng, count(build_query(rng))
+
+
 def count_only(start_year: int, end_year: int) -> None:
-    total = count(build_query(start_year, end_year))
-    print(f"Query: {build_query(start_year, end_year)}")
-    print(f"Total matches {start_year}-{end_year}: {total}\n")
+    total = 0
     print("Per year:")
     for y in range(start_year, end_year + 1):
-        n = count(f"({TOPIC}) AND {FILTERS} AND {y}[dp]")
+        n = count(build_query(str(y)))
+        total += n
         print(f"  {y}: {n}")
-    print(
-        "\nGuide: under ~2,000 is too few (widen the years or the query); "
-        "over ~10,000 should be narrowed by year."
-    )
+    print(f"\nTotal {start_year}-{end_year}: {total}")
+    print("Guide: under ~2,000 is too few; over ~15,000 consider narrowing the years.")
 
 
-def fetch(start_year: int, end_year: int, max_records: int) -> None:
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-    term = build_query(start_year, end_year)
-
+def fetch_window(label: str, date_range: str, n: int) -> None:
     r = get(
         "esearch.fcgi",
         db="pubmed",
-        term=term,
+        term=build_query(date_range),
         usehistory="y",
         retmax=0,
         sort="pub_date",
         retmode="json",
     )
     res = r.json()["esearchresult"]
-    total_matches = int(res["count"])
     webenv, qkey = res["webenv"], res["querykey"]
-    total = min(total_matches, max_records)
-    print(f"{total_matches} matches; fetching {total}")
-
-    for start in range(0, total, BATCH):
-        f = RAW_DIR / f"pubmed_{start:06d}.xml"
+    for start in range(0, n, BATCH):
+        f = RAW_DIR / f"pubmed_{label}_{start:05d}.xml"
         if f.exists():  # lets an interrupted run resume
             continue
         r = get(
@@ -109,40 +118,53 @@ def fetch(start_year: int, end_year: int, max_records: int) -> None:
             query_key=qkey,
             WebEnv=webenv,
             retstart=start,
-            retmax=min(BATCH, total - start),
+            retmax=min(BATCH, n - start),
             rettype="abstract",
             retmode="xml",
         )
         f.write_bytes(r.content)
-        print(f"saved {f.name} ({min(start + BATCH, total)}/{total})")
+        print(f"  saved {f.name} ({min(start + BATCH, n)}/{n})")
+
+
+def fetch(start_year: int, end_year: int) -> None:
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    manifest_windows = []
+    total = 0
+    for y in range(start_year, end_year + 1):
+        for label, rng, n in windows_for_year(y):
+            print(f"{label}: {n} records")
+            fetch_window(label, rng, n)
+            manifest_windows.append({"window": label, "date_range": rng, "records": n})
+            total += n
 
     manifest = {
-        "query": term,
+        "query_template": build_query("<date_range>"),
         "pulled_on": date.today().isoformat(),
-        "total_matches": total_matches,
-        "records_fetched": total,
         "years": [start_year, end_year],
+        "total_records": total,
+        "windows": manifest_windows,
         "sort": "pub_date",
     }
     (RAW_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    print("wrote manifest.json")
+    print(f"\nDone: {total} records. Wrote manifest.json")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--start-year", type=int, default=2015)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--start-year", type=int, default=2024)
     ap.add_argument("--end-year", type=int, default=date.today().year)
-    ap.add_argument("--max-records", type=int, default=10000)
-    ap.add_argument("--count-only", action="store_true", help="print counts and exit without downloading")
+    ap.add_argument("--count-only", action="store_true", help="print counts and exit")
     args = ap.parse_args()
 
-    if not EMAIL:
-        raise SystemExit("Set NCBI_EMAIL in your environment or .env file.")
+    if not EMAIL or EMAIL == "you@example.com":
+        raise SystemExit("Set NCBI_EMAIL to your real email in your environment or .env file.")
 
     if args.count_only:
         count_only(args.start_year, args.end_year)
     else:
-        fetch(args.start_year, args.end_year, args.max_records)
+        fetch(args.start_year, args.end_year)
 
 
 if __name__ == "__main__":
