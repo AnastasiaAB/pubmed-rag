@@ -1,0 +1,24 @@
+# Data pull and parsing
+requests
+lxml
+pandas
+tqdm
+python-dotenv
+
+# Retrieval
+numpy
+scikit-learn
+rank-bm25
+sentence-transformers
+faiss-cpu
+
+# Evaluation and plotting
+matplotlib
+
+# Generation (decide later: local LLM runtime or API client)
+# transformers
+# torch
+# anthropic
+
+# Dev
+pytest
